@@ -1,0 +1,5 @@
+.env
+bot-state*.json
+node_modules/
+output/
+out/
