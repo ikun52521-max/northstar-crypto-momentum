@@ -16,12 +16,12 @@ moves.
   (predicted.gg serves no market data). Each symbol gets a momentum score =
   (8-minute EMA / 21-minute EMA − 1) + 15-minute return.
 - Entry: only the single strongest symbol, and only when its score clears a
-  small positive threshold — the short trend must be above the long trend and
+  small positive threshold (+0.04%) — the short trend must be above the long trend and
   price must actually have been rising.
-- Sizing: roughly $1,500 notional per position, quantity rounded to 6 decimal
+- Sizing: roughly $750 notional per position, quantity rounded to 6 decimal
   places, market orders with `time_in_force: "gtc"`.
 - Exits (sell the full position): take-profit at +0.8%, stop-loss at −0.5%,
-  momentum score turning negative, or a 45-minute maximum hold, whichever
+  momentum score turning negative, or a 30-minute maximum hold, whichever
   comes first.
 
 ## Scoring note
@@ -74,7 +74,7 @@ defaults to `https://api.predicted.gg`.
 
 - At most 1 open position at a time; the bot reconciles against the venue's
   position list before entering and will not stack a second position.
-- ~$1,500 notional per position.
+- ~$750 notional per position.
 - Hard cap of 40 orders per UTC day, persisted in the state file.
 - Take-profit / stop-loss / momentum-fade / max-hold exits as above.
 - API errors surface only HTTP status plus the venue error code/message —

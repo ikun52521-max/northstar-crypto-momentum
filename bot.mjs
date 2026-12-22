@@ -6,7 +6,7 @@
 //
 // Idea: follow short-horizon momentum, but size small. Scoring is
 // MPPM with gamma = 10, which punishes variance hard, so the bot holds
-// at most one ~$1,500 position, exits quickly on take-profit,
+// at most one ~$750 position, exits quickly on take-profit,
 // stop-loss, momentum fade, or a max-hold timer, and caps orders/day.
 //
 // Every race order is tagged client_order_id = mf1.<commit8>.<n> where
@@ -24,14 +24,14 @@ import { fileURLToPath } from "node:url";
 // ---------------------------------------------------------------- config
 
 const SYMBOLS = ["BTC-USD", "ETH-USD", "SOL-USD"];
-const NOTIONAL_USD = 1500; // per position; deliberately small for gamma=10
+const NOTIONAL_USD = 750; // per position; deliberately small for gamma=10
 const FAST_EMA = 8; // minutes
 const SLOW_EMA = 21; // minutes
 const RETURN_LOOKBACK = 15; // minutes
-const ENTRY_THRESHOLD = 0.0006; // combined score must clear this to enter
+const ENTRY_THRESHOLD = 0.0004; // +0.04%; combined score must clear this to enter
 const TAKE_PROFIT = 0.008; // +0.8%
 const STOP_LOSS = -0.005; // -0.5%
-const MAX_HOLD_MS = 45 * 60 * 1000;
+const MAX_HOLD_MS = 30 * 60 * 1000;
 const MAX_ORDERS_PER_DAY = 40;
 const API_BASE = process.env.CT_API_URL || process.env.PREDICTED_API_URL || "https://api.predicted.gg";
 const COINBASE_BASE = "https://api.exchange.coinbase.com";
@@ -125,7 +125,9 @@ async function placeOrder(state, { symbol, side, qty }) {
     symbol,
     asset_class: "crypto",
     side,
-    qty: qty.toFixed(6),
+    // Venue quantities carry up to 8 decimals (e.g. "0.10145125");
+    // formatting to 6 would leave dust behind on a flatten.
+    qty: qty.toFixed(8).replace(/\.?0+$/, ""),
     type: "market",
     time_in_force: "gtc",
   };
@@ -210,22 +212,40 @@ async function scanMarket() {
 
 // ------------------------------------------------------------ venue state
 
+// The venue returns { as_of, items: [...] }. Accept that shape plus a
+// bare array and { positions: [...] } defensively. Anything else is
+// unrecognized and returns null (not []): callers must treat null as
+// "unknown", never as "flat", or a shape change would silently clear
+// a live local position and stack a second entry on top of it.
 function positionList(payload) {
   if (Array.isArray(payload)) return payload;
+  if (payload && Array.isArray(payload.items)) return payload.items;
   if (payload && Array.isArray(payload.positions)) return payload.positions;
-  return [];
+  return null;
 }
 
 function positionQty(position) {
+  // Venue qty is a decimal string (e.g. "0.101400"); Number() parses it.
   const raw = position.qty ?? position.quantity ?? position.size ?? 0;
   const qty = Number(raw);
   return Number.isFinite(qty) ? qty : 0;
 }
 
+function positionSymbol(position) {
+  return String(position.symbol ?? "").trim().toUpperCase();
+}
+
 async function openCryptoPositions() {
   const payload = await venue("/v1/positions");
-  return positionList(payload).filter(
-    (p) => Math.abs(positionQty(p)) > 0 && (p.asset_class === "crypto" || SYMBOLS.includes(p.symbol)),
+  const list = positionList(payload);
+  if (list === null) {
+    throw new Error("unrecognized /v1/positions payload shape; venue state unknown");
+  }
+  return list.filter(
+    (p) =>
+      Math.abs(positionQty(p)) > 0 &&
+      SYMBOLS.includes(positionSymbol(p)) &&
+      (p.asset_class === undefined || p.asset_class === null || p.asset_class === "crypto"),
   );
 }
 
@@ -243,7 +263,7 @@ async function printStatus() {
   }
   for (const p of positions) {
     console.log(
-      `position ${p.symbol} qty=${positionQty(p)} ` +
+      `position ${positionSymbol(p)} qty=${positionQty(p)} ` +
         `avg_entry=${pick(p, ["avg_entry_price", "average_entry_price", "entry_price"]) ?? "?"}`,
     );
   }
@@ -252,20 +272,28 @@ async function printStatus() {
 // ---------------------------------------------------------------- actions
 
 async function flattenAll(state) {
+  // Throws on fetch failure / unrecognized shape: local state is left
+  // untouched rather than falsely reporting flat.
   const positions = await openCryptoPositions();
   if (positions.length === 0) {
     console.log("flatten: no open crypto positions");
   }
+  let allPlaced = true;
   for (const p of positions) {
     const qty = positionQty(p);
-    await placeOrder(state, {
-      symbol: p.symbol,
+    const result = await placeOrder(state, {
+      symbol: positionSymbol(p),
       side: qty > 0 ? "sell" : "buy",
       qty: Math.abs(qty),
     });
+    if (!result) allPlaced = false;
   }
-  state.position = null;
-  saveState(state);
+  if (allPlaced) {
+    state.position = null;
+    saveState(state);
+  } else {
+    console.log("flatten: an order was not placed; keeping local position state");
+  }
 }
 
 // One decision cycle: manage an open position first, otherwise look
@@ -279,15 +307,33 @@ async function cycle(state) {
   }
   const bySymbol = new Map(readings.map((r) => [r.symbol, r]));
 
-  // Reconcile with the venue when we can: the venue is the truth about
-  // what is actually open, local state only remembers entry context.
+  // Reconcile with the venue: the venue is the truth about what is
+  // actually open, local state only remembers entry context. If the
+  // positions fetch fails or its shape is unrecognized, venue state is
+  // unknown: keep any local position and do not enter this cycle.
   let venuePositions = null;
   if (!dryRun) {
-    venuePositions = await openCryptoPositions();
-    if (venuePositions.length === 0 && state.position) {
-      console.log(`local position ${state.position.symbol} not open at venue; clearing`);
-      state.position = null;
-      saveState(state);
+    try {
+      venuePositions = await openCryptoPositions();
+    } catch (error) {
+      console.log(
+        `positions reconcile failed (${error.message}); ` +
+          `keeping local position and not entering this cycle`,
+      );
+      return;
+    }
+    if (state.position) {
+      const heldSymbol = String(state.position.symbol ?? "").trim().toUpperCase();
+      const match = venuePositions.find((p) => positionSymbol(p) === heldSymbol);
+      if (!match) {
+        console.log(`local position ${heldSymbol} not open at venue; clearing`);
+        state.position = null;
+        saveState(state);
+      } else if (Math.abs(positionQty(match)) !== state.position.qty) {
+        // Venue qty (decimal string) is authoritative for exit sizing.
+        state.position.qty = Math.abs(positionQty(match));
+        saveState(state);
+      }
     }
   }
 
